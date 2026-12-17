@@ -40,6 +40,8 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   answers its questions to use a tool. One app owns the sessions at a time. While another app holds them (an older
   Nexus install still running), this build only reads them and says so. Take over, then quit the other app: this
   build runs them once it closes.
+- On Linux, choose **Floating chat** from a Code session's title menu to follow recent activity and reply in a
+  compact window. Use the expand button to return to the full session. The window stays above other apps on X11.
 - Switch between Claude Code and Codex from a Code session's model picker.
   Confirm which provider receives the original request and recent messages, and who pays for the new agent.
   The old agent and its sub-agents stop. The next message continues in the same thread and worktree.
