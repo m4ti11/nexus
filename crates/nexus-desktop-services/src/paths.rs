@@ -294,6 +294,21 @@ pub fn save_app_gateway_url(url: &str) {
     });
 }
 
+/// When this app last finished a person's sign-in to `url`, in Unix ms by this computer's clock: "Enable Remote control
+/// on this computer?" asks for a recent one. None before the first sign-in this app recorded, or for another Gateway.
+pub fn signed_in_at(url: &str) -> Option<i64> {
+    let stored = stored_setting("lastSignIn")?;
+    (stored.get("url")?.as_str()? == url)
+        .then(|| stored.get("at")?.as_i64())
+        .flatten()
+}
+
+pub fn set_signed_in_at(url: &str, at: i64) {
+    update_app_settings(|stored| {
+        stored.insert("lastSignIn".into(), serde_json::json!({"url": url, "at": at}));
+    });
+}
+
 /// A Gateway chosen from Local keeps its saved credential parked across app launches.
 pub fn gateway_restore_suppressed(url: &str) -> bool {
     stored_setting("signedOutGateway")
@@ -325,6 +340,21 @@ pub fn setup_line() -> nexus_desktop_core::setup_line::State {
 pub fn save_setup_line(state: nexus_desktop_core::setup_line::State) {
     update_app_settings(|stored| {
         stored.insert("setupLine".into(), serde_json::to_value(state).unwrap_or(Value::Null));
+    });
+}
+
+/// How long the person's last cloud starts took, in seconds, oldest first (`cloud/start_steps.rs`).
+pub fn cloud_start_times() -> Vec<u64> {
+    app_settings_file()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|settings| serde_json::from_value(settings.get("cloudStartTimes")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cloud_start_times(times: &[u64]) {
+    update_app_settings(|stored| {
+        stored.insert("cloudStartTimes".into(), times.into());
     });
 }
 

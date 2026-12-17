@@ -266,12 +266,13 @@ pub enum Say {
         images: Vec<Image>,
         person: bool,
         /// Desktop settings authority attached to this exact message by Workbench.
-        mcp_setup: Option<String>,
+        setup_authority: Option<crate::app_actions::setup_rights::Authority>,
     },
     /// A linked session's message or inbox nudge. Its refusal leaves the message in the inbox.
     LinkedSteer {
         seq: i64,
         text: String,
+        setup_authority: Option<crate::app_actions::setup_rights::Authority>,
     },
     Interrupt {
         request: String,
@@ -328,18 +329,31 @@ pub enum Say {
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueuedTurn {
     /// A person's input already queued in the driver, with its own Desktop authority.
-    DriverInput(Option<String>),
+    DriverInput(Option<crate::app_actions::setup_rights::Authority>),
     Notice(String),
 }
 
 impl QueuedTurn {
-    pub(crate) fn steer(person: bool, text: &str, mcp_setup: Option<String>) -> Self {
+    pub(crate) fn steer(
+        person: bool,
+        text: &str,
+        setup_authority: Option<crate::app_actions::setup_rights::Authority>,
+    ) -> Self {
         if person {
-            Self::DriverInput(mcp_setup)
+            Self::DriverInput(setup_authority)
         } else {
             Self::Notice(text.into())
         }
     }
+}
+
+/// The source of input the agent confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// A person's or linked session's message, identified by its event sequence.
+    Message(i64),
+    /// A notice identified by the text Workbench sent.
+    Notice(String),
 }
 
 /// What one line of the agent's output means for the session.
@@ -363,6 +377,8 @@ pub enum Out {
         text: String,
         parent: Option<String>,
     },
+    /// Withdraw an exact draft. The producer must stop streaming the withdrawn item.
+    WithdrawDraft { id: String, parent: Option<String> },
     /// The conversation is live under this id, on this model, with this version of the agent.
     Init {
         native_id: String,
@@ -381,6 +397,9 @@ pub enum Out {
     LinkedSteer { seq: i64, taken: bool },
     /// The provider injected a notice into the running prompt.
     NoticeInjected { text: String },
+    /// The turn about to end failed on a passing fault at the agent's provider (`provider_retry`): it runs again by
+    /// itself. Comes right before its `Result`.
+    Busy(crate::provider_retry::Busy),
     /// The turn ended. `total_cost_usd` counts every turn of this process so far, when the agent reports it.
     Result {
         total_cost_usd: Option<f64>,
@@ -429,6 +448,8 @@ pub enum Out {
     /// (`--replay-user-messages`), or Codex recorded it as a `userMessage` item. `texts`: its text parts (Codex joins a
     /// message sent before its turn was named into the one before, so one echo can hold two).
     Taken { texts: Vec<String> },
+    /// The agent confirmed inputs whose origins the protocol can identify.
+    InputConfirmed { origins: Vec<InputOrigin> },
     /// Antigravity: whether agy offers its `auto` mode on this sign-in, as its session's answer or its refusal of
     /// `auto` said. Its next start's arguments depend on it ([`crate::harness::antigravity::args`]).
     AutoOffered(bool),
@@ -468,7 +489,13 @@ pub trait Protocol: Send {
         false
     }
 
-    fn say(&mut self, say: Say) -> Vec<Out>;
+    /// Send input that has no stored event sequence.
+    fn say(&mut self, say: Say) -> Vec<Out> {
+        self.say_with_seq(say, None)
+    }
+
+    /// Send input with its stored event sequence, when the input has one.
+    fn say_with_seq(&mut self, say: Say, seq: Option<i64>) -> Vec<Out>;
     /// One line of the agent's stdout.
     fn read(&mut self, line: &str) -> Vec<Out>;
     /// Absolute deadline for the next billing request or reply timeout.
@@ -499,6 +526,8 @@ pub trait Protocol: Send {
 /// How a session's agent process starts.
 #[derive(Debug, Clone, Copy)]
 pub struct Start<'a> {
+    /// The run uses the person's own sign-in.
+    pub on_subscription: bool,
     pub mode: PermissionMode,
     pub model: Option<&'a str>,
     pub effort: Option<Effort>,
@@ -626,14 +655,8 @@ pub fn fast_allowed(agent: SessionAgent, via: Via) -> bool {
     }
 }
 
-/// Whether the workbench answers an ask about `tool` without the person. It answers only Nexus's own agent's
-/// permission asks, in Auto or Full access ([`PermissionMode::allows_unasked`]), as its harness says
-/// ([`crate::harness::Harness::answers_asks`]).
-///
-/// A coding agent ([`SessionAgent::coding`]) maps each mode to its own setting. Claude Code takes `--permission-mode`.
-/// Codex takes `approvalPolicy` and `approvalsReviewer`. Antigravity takes `toolPermission`. That setting decides what
-/// runs without asking. So an ask that still comes is for the person.
-///
+/// Whether the workbench answers an ask about `tool` without the person.
+/// Nexus answers its own agent's permission asks in Auto and Full access.
 /// A question ([`QUESTION_TOOL`]) or a plan ([`PLAN_TOOL`]) is the person's for every agent.
 pub fn answers_ask(agent: SessionAgent, mode: PermissionMode, tool: &str) -> bool {
     harness(agent).answers_asks() && mode.allows_unasked() && tool != QUESTION_TOOL && tool != PLAN_TOOL
@@ -643,8 +666,6 @@ pub fn answers_ask(agent: SessionAgent, mode: PermissionMode, tool: &str) -> boo
 mod tests {
     use super::*;
 
-    /// The workbench answers no coding agent's ask, in any mode. It answers Nexus's own agent's permission asks in
-    /// Auto and Full access. It never answers a question or a plan.
     #[test]
     fn workbench_answers_only_nexus_agents_permission_asks_in_auto_and_full_access() {
         let modes = [
@@ -688,6 +709,7 @@ mod tests {
                 cwd: "/work",
                 rewind: None,
                 rewind_required: false,
+                on_subscription: false,
                 instructions: None,
                 prompt: None,
                 name: None,
@@ -724,6 +746,7 @@ mod tests {
             cwd: "/work",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -966,6 +989,7 @@ mod tests {
                     cwd: "/work/repo",
                     rewind,
                     rewind_required: false,
+                    on_subscription: false,
                     instructions: Some(&file),
                     prompt: None,
                     name: Some("orchestrator"),

@@ -30,6 +30,10 @@ use crate::driver::{Background, Out, Protocol, Say, Start, cap};
 use crate::event::{Effort, Image, PermissionMode, PermissionSuggestion, TaskDetail, TaskStatus, Usage, WbEvent};
 use crate::harness::Harness;
 use crate::harness::codex::{collaboration_mode, policy, reviewer, sandbox_policy};
+use crate::provider_retry::Busy;
+
+mod lead_replies;
+use lead_replies::LeadReplies;
 
 /// The arguments for one run: the model and effort as config overrides (so the host can replace the model, as it does
 /// Claude Code's `--model`), then the app server.
@@ -164,7 +168,8 @@ pub struct Driver {
     elicitations: HashMap<String, Value>,
     /// The open approvals a sub-agent asked for, by our request id: a decline of one says no reason to the session.
     asked_by_children: HashSet<String>,
-    /// Streamed text so far, by item.
+    lead_replies: LeadReplies,
+    /// Streamed sub-agent text so far, by item.
     texts: HashMap<String, String>,
     /// The first tool of each item seen starting, for the approval that follows it.
     tools: HashMap<String, (String, Value)>,
@@ -182,9 +187,9 @@ pub struct Driver {
     /// When the plan's used-up limit resets (epoch milliseconds), as Codex last reported its limits
     /// (`account/rateLimits/updated`).
     limit_resets: Option<i64>,
-    /// The error Codex last said it retries after, in the turn under way: each one is said once (`error` with
-    /// `willRetry`).
-    retrying: Option<String>,
+    /// The `codexErrorInfo` of the error that Codex said ends the turn under way (`error` with `willRetry: false`): a
+    /// `turn/completed` that carries none reads it (`provider_retry`).
+    failure: Option<Value>,
 }
 
 /// A turn's `codexErrorInfo` says the plan's usage limit stopped it: `usageLimitExceeded`, as a name or as the one key
@@ -265,6 +270,7 @@ impl Driver {
             questions: HashSet::new(),
             elicitations: HashMap::new(),
             asked_by_children: HashSet::new(),
+            lead_replies: LeadReplies::default(),
             texts: HashMap::new(),
             tools: HashMap::new(),
             started: HashSet::new(),
@@ -280,7 +286,7 @@ impl Driver {
             version: None,
             account_revision: 0,
             limit_resets: None,
-            retrying: None,
+            failure: None,
         }
     }
 
@@ -650,7 +656,8 @@ impl Driver {
             return vec![];
         };
         self.turn = Turn::Running { id: id.into() };
-        self.retrying = None;
+        self.lead_replies.started();
+        self.failure = None;
         let mut out = vec![Out::Cursor(id.into())];
         if interrupt {
             // Interrupted before it was named: what was meant for it runs as the next turn.
@@ -841,6 +848,7 @@ impl Driver {
             }
             (Asked::Turn, Some(error)) => {
                 self.turn = Turn::Idle;
+                self.lead_replies.clear_streaming();
                 let mut out = self.defer_steers();
                 out.push(Out::Result {
                     total_cost_usd: None,
@@ -885,16 +893,25 @@ impl Driver {
             _ => return vec![],
         }
         self.turn = Turn::Idle;
+        self.lead_replies.ended(id);
         // Ended before Codex named it: what was meant for it runs next.
         let mut out = self.defer_steers();
         let status = text(turn.get("status"));
-        let error = (status == "failed").then(|| {
-            turn.pointer("/error/message")
+        let failure = self.failure.take();
+        let info = turn.pointer("/error/codexErrorInfo").or(failure.as_ref());
+        let busy = (status == "failed").then(|| Busy::of_codex(info)).flatten();
+        let error = (status == "failed").then(|| match busy {
+            Some(busy) => busy.sentence("Codex"),
+            None => turn
+                .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("Codex could not finish the turn.")
-                .to_string()
+                .to_string(),
         });
-        if error.is_some() && usage_limit(turn.pointer("/error/codexErrorInfo")) {
+        if let Some(busy) = busy {
+            out.push(Out::Busy(busy));
+        }
+        if error.is_some() && usage_limit(info) {
             out.push(Out::RateLimit {
                 session: None,
                 weekly: None,
@@ -1215,38 +1232,19 @@ impl Driver {
                 }
                 None => vec![],
             },
-            // Codex retries a failed request by itself (the model at capacity, the stream cut) and says so only here:
-            // without it the turn shows nothing while it waits. Only the turn under way's: a notice outside a turn
-            // would open one that Codex never ends. One that will not retry ends the turn, which says it.
+            // Codex retries a failed request by itself (the model at capacity, the stream cut): those errors say
+            // nothing, as Codex handles them. One it will not retry ends the turn; its kind decides whether Nexus runs
+            // the turn again.
             "error"
-                if params.get("willRetry").and_then(Value::as_bool) == Some(true)
+                if params.get("willRetry").and_then(Value::as_bool) == Some(false)
                     && matches!(&self.turn, Turn::Running { id }
                         if params.get("turnId").and_then(Value::as_str).is_none_or(|turn| turn == id)) =>
             {
-                let error = params
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("an error")
-                    .to_string();
-                if self.retrying.as_ref() == Some(&error) {
-                    return vec![];
-                }
-                self.retrying = Some(error.clone());
-                vec![Out::Event(WbEvent::Notice {
-                    text: format!("Codex is retrying after an error: {error}"),
-                })]
+                self.failure = params.pointer("/error/codexErrorInfo").cloned();
+                vec![]
             }
             "turn/completed" => self.completed(params.get("turn").unwrap_or(&Value::Null)),
-            "item/agentMessage/delta" => {
-                let id = text(params.get("itemId"));
-                let so_far = self.texts.entry(id.clone()).or_default();
-                so_far.push_str(params.get("delta").and_then(Value::as_str).unwrap_or_default());
-                vec![Out::Delta {
-                    id,
-                    text: so_far.clone(),
-                    parent: None,
-                }]
-            }
+            "item/agentMessage/delta" => self.lead_reply_delta(params),
             "item/started" => self.item(params.get("item").unwrap_or(&Value::Null), false, None),
             // One of the person's messages, recorded in the conversation: a steer only once Codex takes it in.
             "item/completed" if params.pointer("/item/type").and_then(Value::as_str) == Some("userMessage") => {
@@ -1259,6 +1257,9 @@ impl Driver {
                     .map(|part| text(part.get("text")))
                     .collect();
                 vec![Out::Taken { texts }]
+            }
+            "item/completed" if params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage") => {
+                self.complete_lead_reply(params)
             }
             "item/completed" => self.item(params.get("item").unwrap_or(&Value::Null), true, None),
             // Only the turn under way's: a plan outside it would open a turn of the session's that Codex never ends.
@@ -1447,7 +1448,7 @@ impl Protocol for Driver {
         ]
     }
 
-    fn say(&mut self, say: Say) -> Vec<Out> {
+    fn say_with_seq(&mut self, say: Say, _seq: Option<i64>) -> Vec<Out> {
         let ack = |request_id: String| {
             vec![Out::Ack {
                 request_id,
@@ -1523,7 +1524,7 @@ impl Protocol for Driver {
                     }],
                 }
             }
-            Say::LinkedSteer { seq, text } => {
+            Say::LinkedSteer { seq, text, .. } => {
                 let steer = Steer::Linked {
                     input: input(&text, &[]),
                     seq,
@@ -1544,10 +1545,10 @@ impl Protocol for Driver {
                 text,
                 images,
                 person,
-                mcp_setup,
+                setup_authority,
             } => {
                 let steer = input(&text, &images);
-                let retry = crate::driver::QueuedTurn::steer(person, &text, mcp_setup);
+                let retry = crate::driver::QueuedTurn::steer(person, &text, setup_authority);
                 match &self.turn {
                     Turn::Running { id } => {
                         let id = id.clone();
@@ -1896,6 +1897,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_scoped_empty_lead_completion_withdraws_its_draft() {
+        let mut codex = codex(false);
+        running(&mut codex);
+        lines(
+            &mut codex,
+            &[json!({"method":"turn/started","params":{
+                "threadId":"thr_1","turn":{"id":"current"}
+            }})],
+        );
+        let delta = |tail| {
+            json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"thr_1","turnId":"current","itemId":"reply","delta":tail
+            }})
+        };
+        let completed = |thread: Option<&str>, turn: Option<&str>, text| {
+            json!({"method":"item/completed","params":{
+                "threadId":thread,"turnId":turn,"item":{"type":"agentMessage","id":"reply","text":text}
+            }})
+        };
+        assert!(matches!(&lines(&mut codex, &[delta("A draft")])[..],
+            [Out::Delta { text, .. }] if text == "A draft"));
+        for invalid in [
+            completed(None, Some("current"), " "),
+            completed(Some("thr_1"), None, " "),
+            completed(Some("foreign"), Some("current"), " "),
+            completed(Some("thr_1"), Some("old"), " "),
+        ] {
+            assert!(lines(&mut codex, &[invalid]).is_empty());
+        }
+        assert!(matches!(&lines(&mut codex, &[delta(" survives")])[..],
+            [Out::Delta { text, .. }] if text == "A draft survives"));
+
+        let blank = completed(Some("thr_1"), Some("current"), " \n");
+        assert_eq!(
+            lines(&mut codex, std::slice::from_ref(&blank)),
+            [Out::WithdrawDraft {
+                id: "reply".into(),
+                parent: None
+            }]
+        );
+        assert!(lines(&mut codex, &[blank, delta("late")]).is_empty());
+        assert!(
+            matches!(&lines(&mut codex, &[completed(Some("thr_1"), Some("current"), "Final")])[..],
+            [Out::Event(WbEvent::Text { text, .. })] if text == "Final")
+        );
+        assert!(lines(&mut codex, &[delta("later")]).is_empty());
+    }
+
+    #[test]
+    fn legacy_turns_expire_lead_buffers_without_a_usable_item_completion() {
+        let mut codex = codex(false);
+        running(&mut codex);
+        let notification = |method: &str, id: &str| {
+            json!({"method":method,"params":{
+                "threadId":"thr_1","turn":{"id":id,"status":"completed"}
+            }})
+        };
+        for (turn, draft, item) in [
+            ("first", "First", json!({"id":"shared","text":" "})),
+            ("second", "Second", json!({"id":"shared"})),
+            ("third", "Third", json!({"id":"","text":""})),
+        ] {
+            lines(&mut codex, &[notification("turn/started", turn)]);
+            let out = lines(
+                &mut codex,
+                &[json!({"method":"item/agentMessage/delta","params":{
+                    "threadId":"thr_1","itemId":"shared","delta":draft
+                }})],
+            );
+            assert!(matches!(&out[..], [Out::Delta { text, .. }] if text == draft));
+            let mut item = item;
+            item["type"] = json!("agentMessage");
+            assert!(lines(&mut codex, &[json!({"method":"item/completed","params":{"item":item}})]).is_empty());
+            lines(&mut codex, &[notification("turn/completed", turn)]);
+        }
+    }
+
+    #[test]
+    fn a_new_turn_keeps_its_early_text_when_the_previous_item_id_is_reused() {
+        let mut codex = codex(false);
+        running(&mut codex);
+        let turn = |method: &str, id: &str| {
+            json!({"method":method,"params":{
+                "threadId":"thr_1","turn":{"id":id,"status":"completed"}
+            }})
+        };
+        let delta = |turn: Option<&str>, tail: &str| {
+            json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"thr_1","turnId":turn,"itemId":"shared","delta":tail
+            }})
+        };
+        let completion = |turn: &str, text: &str| {
+            json!({"method":"item/completed","params":{
+                "threadId":"thr_1","turnId":turn,"item":{"type":"agentMessage","id":"shared","text":text}
+            }})
+        };
+        lines(
+            &mut codex,
+            &[turn("turn/started", "first"), delta(Some("first"), "Old")],
+        );
+        assert!(matches!(
+            &lines(&mut codex, &[completion("first", " ")])[..],
+            [Out::WithdrawDraft { .. }]
+        ));
+        lines(&mut codex, &[turn("turn/completed", "first")]);
+
+        assert!(
+            lines(
+                &mut codex,
+                &[delta(None, "late legacy"), delta(Some("first"), "late scoped")]
+            )
+            .is_empty()
+        );
+        let early = lines(&mut codex, &[delta(Some("second"), "New")]);
+        assert!(matches!(&early[..], [Out::Delta { text, .. }] if text == "New"));
+        assert!(lines(&mut codex, &[completion("first", "Old final")]).is_empty());
+        lines(&mut codex, &[turn("turn/started", "second")]);
+
+        assert!(
+            lines(
+                &mut codex,
+                &[completion("first", " "), completion("first", "Old final")]
+            )
+            .is_empty()
+        );
+        let current = lines(&mut codex, &[delta(Some("second"), " draft")]);
+        assert!(matches!(&current[..], [Out::Delta { text, .. }] if text == "New draft"));
+    }
+
+    #[test]
     fn preserves_mcp_and_dynamic_tool_images() {
         for item in [
             json!({"id":"shot", "type":"mcpToolCall", "server":"browser", "tool":"screenshot",
@@ -2043,6 +2174,7 @@ mod tests {
             cwd: "/r",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -2181,6 +2313,7 @@ mod tests {
             cwd: "/r",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -2228,6 +2361,7 @@ mod tests {
             cwd: "/r",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -2257,6 +2391,7 @@ mod tests {
             cwd: "/r",
             rewind: Some("turn_2"),
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -2523,6 +2658,7 @@ mod tests {
                 cwd: "/r",
                 rewind: None,
                 rewind_required: false,
+                on_subscription: false,
                 instructions: None,
                 prompt: None,
                 name: None,
@@ -2608,7 +2744,7 @@ mod tests {
             text: text.into(),
             images: vec![],
             person: true,
-            mcp_setup: None,
+            setup_authority: None,
         }
     }
 
@@ -2623,7 +2759,7 @@ mod tests {
             text: text.into(),
             images: vec![],
             person: false,
-            mcp_setup: None,
+            setup_authority: None,
         };
         assert!(c.say(notice("before the name")).is_empty());
         lines(&mut c, &[json!({"id":3,"result":{"turn":{"id":"turn_1"}}})]);
@@ -2663,10 +2799,14 @@ mod tests {
         c.say(user("one"));
         lines(&mut c, &[json!({"id":3,"result":{"turn":{"id":"turn_1"}}})]);
         let mut verified = steer("local Desktop follow-up");
-        let Say::Steer { ref mut mcp_setup, .. } = verified else {
+        let Say::Steer {
+            ref mut setup_authority,
+            ..
+        } = verified
+        else {
             panic!("steer input")
         };
-        *mcp_setup = Some("desktop-authority".into());
+        *setup_authority = Some("desktop-authority".into());
         c.say(verified);
         c.say(steer("wire follow-up"));
         // Replies need not arrive in the order the inputs were sent.
@@ -2759,31 +2899,51 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_says_its_error_once_per_turn_and_only_inside_one() {
+    fn codex_retries_say_nothing_and_an_overloaded_end_runs_the_turn_again() {
         let mut c = codex(false);
         running(&mut c);
-        let retry = |message: &str, will: bool| {
+        let error = |will: bool| {
             json!({"method":"error","params":{"threadId":"thr_1","turnId":"turn_1","willRetry":will,
-                "error":{"message":message,"codexErrorInfo":"serverOverloaded"}}})
+                "error":{"message":"Selected model is at capacity. Please try a different model.",
+                "codexErrorInfo":"serverOverloaded"}}})
         };
-        let capacity = "Selected model is at capacity. Please try a different model.";
-        // Outside a turn: nothing, as a notice would open a turn Codex never ends.
-        assert_eq!(lines(&mut c, &[retry(capacity, true)]), []);
         c.say(user("work"));
         lines(&mut c, &[json!({"id":3,"result":{"turn":{"id":"turn_1"}}})]);
+        // Codex retries these by itself: no raw notice.
+        assert_eq!(lines(&mut c, &[error(true), error(true)]), []);
+        // The last one ends the turn. The end carries no kind; the error before it says the servers were busy.
         let out = lines(
             &mut c,
-            &[retry(capacity, true), retry(capacity, true), retry(capacity, false)],
+            &[
+                error(false),
+                json!({"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"failed",
+                    "error":{"message":"Selected model is at capacity. Please try a different model."}}}}),
+            ],
         );
         assert!(
-            matches!(out.as_slice(), [Out::Event(WbEvent::Notice { text })] if text.ends_with(capacity)),
+            matches!(
+                out.as_slice(),
+                [Out::Busy(Busy::Overloaded), Out::Result { error: Some(e), .. }, ..]
+                    if e == "Codex's servers are overloaded."
+            ),
             "{out:?}"
         );
-        // Another error in the same turn is said too; another turn's retry is not this one's.
-        assert_eq!(lines(&mut c, &[retry("stream disconnected", true)]).len(), 1);
-        let other = json!({"method":"error","params":{"threadId":"thr_1","turnId":"turn_0","willRetry":true,
-            "error":{"message":"late"}}});
-        assert_eq!(lines(&mut c, &[other]), []);
+        // The next turn's failure of another kind keeps Codex's words and does not run again.
+        c.say(user("again"));
+        let out = lines(
+            &mut c,
+            &[
+                json!({"id":4,"result":{"turn":{"id":"turn_2"}}}),
+                json!({"method":"turn/completed","params":{"turn":{"id":"turn_2","status":"failed",
+                    "error":{"message":"bad request","codexErrorInfo":"badRequest"}}}}),
+            ],
+        );
+        assert!(!out.iter().any(|out| matches!(out, Out::Busy(_))), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|out| matches!(out, Out::Result { error: Some(e), .. } if e == "bad request")),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -4097,6 +4257,7 @@ mod tests {
             cwd: "/p",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -4131,6 +4292,7 @@ mod tests {
             cwd: "/p",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,

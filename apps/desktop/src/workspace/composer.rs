@@ -135,9 +135,6 @@ impl Workspace {
             ComposerEvent::Edited => {
                 self.chat_skills_typed(cx);
                 self.slash_recent_typed(cx);
-                // A sleeping cloud machine starts waking at the first key, before the message is sent.
-                let typed = !self.composer.state(cx).empty;
-                self.wake_on_typing(typed, cx);
             }
         }
     }
@@ -905,6 +902,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.composer.edit(cx, |composer, _| composer.attaching -= 1);
                 let problem = this.merge_attachments(owner, prepared, cx).or(after);
+                this.held_send_attached(problem.is_some(), cx);
                 this.composer
                     .edit(cx, |composer, _| composer.note = problem.map(Into::into));
                 cx.notify();

@@ -265,6 +265,44 @@ async fn the_agents_calls_drive_the_machines_browser_and_the_app_hears_its_tabs(
 }
 
 #[tokio::test]
+async fn a_full_browser_closes_its_oldest_tab_for_a_new_one() {
+    let (browsers, calls, _hub, dir) = browsers().await;
+    let url = json!({"url": "https://docs.example.com/"});
+    tool(&browsers, "t1", "browser_open", url.clone()).await;
+    for _ in 1..super::machine::MAX_TABS {
+        let new = tool(&browsers, "t1", "browser_new_tab", url.clone()).await;
+        assert_eq!(new["isError"], false, "{new}");
+    }
+    assert!(
+        !calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|call| call == "Target.closeTarget")
+    );
+    let new = tool(&browsers, "t1", "browser_new_tab", url.clone()).await;
+    assert_eq!(new["isError"], false, "a full browser still opens a tab: {new}");
+    let listed = text(&tool(&browsers, "t1", "browser_tabs", json!({})).await);
+    let ids: Vec<&str> = listed["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .filter_map(|tab| tab["tab"].as_str())
+        .collect();
+    assert_eq!(ids.len(), super::machine::MAX_TABS);
+    assert!(!ids.contains(&"t1"), "the oldest tab closed");
+    assert_eq!(listed["active"], text(&new)["tab"], "the new tab is active");
+    assert!(
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|call| call == "Target.closeTarget")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_secret_field_or_a_purchase_is_refused_on_the_machine() {
     let (browsers, calls, _hub, dir) = browsers().await;
     tool(
@@ -448,4 +486,24 @@ fn popups_join_the_tabs_and_closed_pages_leave() {
         tabs,
         vec![("t2".to_string(), "https://a.example/".to_string(), String::new(), true)]
     );
+}
+
+#[tokio::test]
+async fn parallel_calls_on_one_session_wait_their_turn_instead_of_failing() {
+    let (browsers, _calls, _hub, dir) = browsers().await;
+    // The first call holds the session while it starts the browser; the others arrive meanwhile.
+    let (opened, tabs, read) = tokio::join!(
+        tool(
+            &browsers,
+            "t1",
+            "browser_open",
+            json!({"url": "https://shop.example.com/"})
+        ),
+        tool(&browsers, "t1", "browser_tabs", json!({})),
+        tool(&browsers, "t1", "browser_read", json!({})),
+    );
+    for result in [&opened, &tabs, &read] {
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

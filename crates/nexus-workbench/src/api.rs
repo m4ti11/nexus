@@ -218,6 +218,8 @@ pub const COMMANDS: &[&str] = &[
     "wb_threads",
     "wb_code_control",
     "wb_code_control_set",
+    "wb_remote_control_answer",
+    "wb_remote_control_sign_out",
     "wb_control_recent",
     "wb_agent_models",
     "wb_project_add",
@@ -302,6 +304,7 @@ pub const COMMANDS: &[&str] = &[
     "wb_thread_events",
     "wb_thread_stream",
     "wb_thread_page",
+    crate::session_results::snapshot::CALL,
     "wb_search",
     "wb_send",
     "wb_attachment_chunk",
@@ -1005,6 +1008,18 @@ impl Api {
                 let choice: Choice = args_of(name, args)?;
                 json(self.set_code_control(choice.enabled).await)
             }
+            "wb_remote_control_answer" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Answer {
+                    accept: bool,
+                    #[serde(default)]
+                    signed_in_at: Option<i64>,
+                }
+                let answer: Answer = args_of(name, args)?;
+                json(self.answer_remote_control(answer.accept, answer.signed_in_at).await)
+            }
+            "wb_remote_control_sign_out" => json(self.remote_control_sign_out().await),
             "wb_control_recent" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1148,7 +1163,11 @@ impl Api {
                 if args.request_id.is_none() {
                     return Err("A session creation ID is required.".into());
                 }
-                json(self.thread_create(args).await)
+                let created = self.thread_create(args).await;
+                if created.is_ok() {
+                    self.setup.session_created();
+                }
+                json(created)
             }
             "wb_pull_requests" => {
                 let a: ProjectArg = args_of(name, args)?;
@@ -1337,6 +1356,11 @@ impl Api {
             "wb_thread_events" => {
                 let a: EventsArgs = args_of(name, args)?;
                 json(self.thread_events(a.thread_id, a.after_seq).await)
+            }
+            crate::session_results::snapshot::CALL => {
+                let request: crate::session_results::snapshot::Request = args_of(name, args)?;
+                let workbench = self.wb.clone();
+                blocking(move || json(Ok(request.read(&workbench)))).await
             }
             "wb_thread_page" => {
                 let a: PageArgs = args_of(name, args)?;
@@ -1859,6 +1883,13 @@ impl Api {
         self.setup.set_script(script);
     }
 
+    /// The project's folder under the home folder, as Gateway's `cloud.json` names it: every repository is cloned into
+    /// it, and it is the session's project. None keeps them in the home folder, the primary as the project.
+    /// nexus-host sets it before [`Api::begin_cloud_setup`].
+    pub fn set_cloud_project_folder(&self, folder: Option<String>) {
+        self.setup.set_project_folder(folder);
+    }
+
     /// The primary's folder and base branch, as Gateway's `cloud.json` names them. nexus-host sets it before
     /// [`Api::begin_cloud_setup`]; unset, the primary is cloned as before.
     pub fn set_cloud_setup_checkout(&self, checkout: cloud_setup::Checkout) {
@@ -1923,6 +1954,11 @@ impl Api {
     /// Where the machine's own setup stands (`wb_cloud_setup`): `idle` when it has none, and the apps clone.
     pub fn cloud_setup(&self) -> cloud_setup::View {
         self.setup.view(|id| self.wb.project(id).ok())
+    }
+
+    /// Whether the machine's own setup clones the repository or runs its setup script now.
+    pub fn cloud_setup_running(&self) -> bool {
+        self.setup.running()
     }
 
     /// Setup failure for Gateway. The caller must redact the reason and any output before sending it.
@@ -1994,7 +2030,8 @@ impl Api {
                 &known,
                 &secrets,
             )?;
-            wb.add_project(&dest)
+            // The project's folder holds every repository: it is the project, and sessions start there.
+            wb.add_project(&setup.project_path(&home, &dest))
         })
         .await;
         match done {
@@ -2812,6 +2849,23 @@ impl Api {
         blocking(move || wb.set_code_control(enabled)).await
     }
 
+    /// The person's answer to "Enable Remote control on this computer?" ([`crate::device_link::consent`]).
+    pub async fn answer_remote_control(
+        &self,
+        accept: bool,
+        signed_in_at: Option<i64>,
+    ) -> Result<crate::session_sync::control::Settings> {
+        let wb = self.wb.clone();
+        blocking(move || wb.answer_remote_control(accept, signed_in_at)).await
+    }
+
+    /// Before the app signs out: Gateway forgets this device's Remote control yes, and the answer here goes
+    /// ([`crate::Workbench::sign_out_remote_control`]).
+    pub async fn remote_control_sign_out(&self) -> Result<()> {
+        self.wb.sign_out_remote_control().await;
+        Ok(())
+    }
+
     pub async fn approve(
         &self,
         thread_id: String,
@@ -2859,7 +2913,7 @@ impl Api {
         images: Vec<Image>,
         files: Vec<FileInput>,
     ) -> Result<()> {
-        let authority = crate::app_actions::mcp::direct_input();
+        let authority = crate::app_actions::setup_rights::direct_input();
         self.queue_edit_input(thread_id, seq, text, images, files, authority)
             .await
     }
@@ -2884,7 +2938,7 @@ impl Api {
         text: String,
         images: Vec<Image>,
         files: Vec<FileInput>,
-        authority: Option<String>,
+        authority: Option<crate::app_actions::setup_rights::Authority>,
     ) -> Result<()> {
         if !files.is_empty() && self.wb.record(&thread_id)?.summary.provider.is_some() {
             return Err("This computer cannot save shared files for a local provider session.".into());

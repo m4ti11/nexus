@@ -75,7 +75,7 @@ impl Protocol for Quiet {
         vec![]
     }
 
-    fn say(&mut self, say: Say) -> Vec<Out> {
+    fn say_with_seq(&mut self, say: Say, _seq: Option<i64>) -> Vec<Out> {
         assert!(matches!(say, Say::User { .. }));
         vec![]
     }
@@ -151,7 +151,16 @@ async fn a_reaped_run_drains_its_result_without_opening_the_queued_turn() {
         state.spawned = true;
         assert!(!state.has_open_turn());
     }
-    workbench.begin_turn("t", &live, false, None, true).expect("start turn");
+    workbench
+        .begin_turn(
+            "t",
+            &live,
+            false,
+            None,
+            true,
+            crate::steered_notices::TurnCause::Ordinary,
+        )
+        .expect("start turn");
     assert!(live.state().has_open_turn());
     workbench.queue("t", "queued message").await.expect("queue message");
     let seq = live
@@ -165,7 +174,14 @@ async fn a_reaped_run_drains_its_result_without_opening_the_queued_turn() {
     live.mark_reaped();
     assert!(
         !workbench
-            .begin_turn("t", &live, true, Some((user_input("late"), seq)), true)
+            .begin_turn(
+                "t",
+                &live,
+                true,
+                Some((user_input("late"), seq)),
+                true,
+                crate::steered_notices::TurnCause::Ordinary
+            )
             .expect("check admission")
     );
     assert!(workbench.steer_notice("t", "late notice").is_err());
@@ -218,7 +234,14 @@ async fn stopping_before_the_launch_opens_a_turn_keeps_the_prompt_unread() {
     workbench.stop_live(&live, StopReason::Stop, None);
     assert!(
         workbench
-            .begin_turn("t", &live, false, Some((user_input("first"), 1)), true)
+            .begin_turn(
+                "t",
+                &live,
+                false,
+                Some((user_input("first"), 1)),
+                true,
+                crate::steered_notices::TurnCause::Ordinary
+            )
             .expect("record the launch turn")
     );
     workbench.finish("t", &live, (0, None), Instant::now()).await;
@@ -253,7 +276,7 @@ async fn a_linked_message_waits_for_a_retiring_run_and_attempts_a_fresh_launch()
     let retiring = workbench.clone();
     let finished = tokio::spawn(async move { retiring.finish("t", &live, (0, None), Instant::now()).await });
     let started = workbench
-        .start(record, user_input("linked message"), 1, StartTurn::Linked, 0, None)
+        .start(record, user_input("linked message"), 1, StartTurn::LINKED, 0, None)
         .await
         .expect("wait for the reaped run");
     finished.await.expect("cleanup");
@@ -277,11 +300,18 @@ async fn a_retry_that_cannot_launch_reports_the_original_prompt_unread() {
         true,
         Some(say.clone()),
         1,
-        StartTurn::Person,
+        StartTurn::PERSON,
     );
     assert!(
         workbench
-            .begin_turn("t", &live, false, Some((say, 1)), true)
+            .begin_turn(
+                "t",
+                &live,
+                false,
+                Some((say, 1)),
+                true,
+                crate::steered_notices::TurnCause::Ordinary
+            )
             .expect("begin resume")
     );
     {
@@ -398,7 +428,7 @@ async fn quitting_counts_only_the_persons_steer_on_a_waiting_linked_turn() {
 }
 
 #[tokio::test]
-async fn an_approval_on_a_reaped_run_stays_pending_for_cleanup() {
+async fn an_approval_on_a_reaped_run_is_done_and_stays_pending_for_cleanup() {
     let (workbench, live) = fixture();
     live.state().pending.insert(
         "approval".into(),
@@ -406,20 +436,20 @@ async fn an_approval_on_a_reaped_run_stays_pending_for_cleanup() {
             tool: "Bash".into(),
             input: json!({}),
             owner: None,
+            tool_use_id: None,
         },
     );
     live.mark_reaped();
-    assert!(
-        workbench
-            .answer_approval("t", "approval", crate::event::Decision::Allow, None, None, None)
-            .is_err()
+    assert_eq!(
+        workbench.answer_approval("t", "approval", crate::event::Decision::Allow, None, None, None),
+        Ok(())
     );
     assert!(live.state().pending.contains_key("approval"));
     assert!(workbench.events("t", 0).expect("events").is_empty());
 }
 
 #[tokio::test]
-async fn a_reaped_run_refuses_task_requests() {
+async fn a_reaped_run_asks_nothing_and_its_task_stop_is_done() {
     let (workbench, live) = fixture();
     {
         let mut state = live.state();
@@ -427,10 +457,8 @@ async fn a_reaped_run_refuses_task_requests() {
         state.spawned = true;
     }
     live.mark_reaped();
-    assert_eq!(
-        workbench.task_stop("t", "task").await.expect_err("reaped task stop"),
-        "The agent is not running."
-    );
+    // The task ended with its agent: nothing is left to stop, and nothing is asked.
+    assert_eq!(workbench.task_stop("t", "task").await, Ok(()));
     assert!(live.state().task_asks.is_empty());
 }
 

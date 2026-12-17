@@ -32,6 +32,7 @@ pub(crate) fn test_live(protocol: impl Protocol + 'static) -> (Arc<Live>, mpsc::
         state: Mutex::new(LiveState {
             pid: None,
             pending: HashMap::new(),
+            terminal_review_due: HashMap::new(),
             turns: VecDeque::new(),
             background: HashSet::new(),
             listed_background: false,
@@ -95,6 +96,8 @@ pub(crate) fn test_live(protocol: impl Protocol + 'static) -> (Arc<Live>, mpsc::
             notice_due: None,
             grant: Some(orchestra::Grant::new()),
             refused: None,
+            busy: None,
+            busy_retries: 0,
             account_dir: None,
             browser: Default::default(),
             resend: None,

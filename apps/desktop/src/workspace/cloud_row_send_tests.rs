@@ -58,6 +58,7 @@ fn waking(error: Option<&str>) -> CloudView {
         detail: None,
         error: error.map(str::to_string),
         code: None,
+        wake: false,
     });
     machine
 }
@@ -284,6 +285,7 @@ fn a_new_cloud_session_has_its_row_before_gateway_made_its_machine(cx: &mut Test
             waiting: Default::default(),
             run: crate::cloud::run_of(REPO),
             memory: None,
+            account: None,
         };
         let mut view = crate::workspace::code_view::pending_code_view(new, window, cx);
         view.pending.as_mut().expect("a draft").cloud = Some(start.clone());
@@ -292,6 +294,7 @@ fn a_new_cloud_session_has_its_row_before_gateway_made_its_machine(cx: &mut Test
             draft: draft.clone(),
             start,
             home: None,
+            since: std::time::Instant::now(),
             failed: None,
         });
         workspace.view = View::Code(view);

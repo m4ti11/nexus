@@ -264,6 +264,28 @@ export interface CloudSetup {
    * branch). Empty when idle. An older host leaves it out.
    */
   repos?: CloudSetupRepo[];
+  /** The start's steps with their times. Null when the machine recorded none; an older host leaves it out. */
+  start?: CloudStartSteps | null;
+}
+
+/**
+ * What a cloud machine does between its boot and its session's first turn, in order. `version` is 1; an app that does not
+ * know the version shows no steps. Times are Unix milliseconds on the machine's clock, and `now` is that clock.
+ */
+export interface CloudStartSteps {
+  version: number;
+  now: number;
+  steps: CloudStartStep[];
+}
+
+/** One step. `finishedAt` is null while it runs: only the last step can. */
+export interface CloudStartStep {
+  /** `code`, `setup` or `agent`. */
+  id: string;
+  /** `getting_code`, `running_setup` or `starting_agent`. */
+  label: string;
+  startedAt: number;
+  finishedAt: number | null;
 }
 
 /** One repository a cloud machine's setup checks out: `owner/name`, its folder's name and its base branch. */
@@ -360,12 +382,13 @@ export type SourceHost = "github" | "gitlab";
 /** An open pull request of a project's repository, as the GitHub CLI lists it (or a GitLab merge request, as `glab` does). */
 /**
  * Why a live session stays loaded (`idle_hold::Hold`): a turn runs, a wake-up may come, work it left keeps it for the
- * longer time, or nothing does. `stopsInMs`: until the idle stop ends it.
+ * longer time, or nothing does. `stopsInMs`: until the idle stop ends it. A `keeps` hold with a watched command says
+ * null: it lasts while the command runs.
  */
 export type IdleHold =
   | { kind: "working" }
   | { kind: "waking" }
-  | { kind: "keeps"; commands: number; crew: boolean; watched: boolean; stopsInMs: number }
+  | { kind: "keeps"; commands: number; crew: boolean; watched: boolean; stopsInMs: number | null }
   | { kind: "idle"; stopsInMs: number };
 
 /** A worktree as Settings › Worktrees lists it (`cleanup::Listed`): a session's, or one no session names. */
@@ -1265,7 +1288,8 @@ export interface Delta {
   parent?: string | null;
   /**
    * Absent: `text` is the whole text so far. A number: `text` follows that many UTF-16 units (a string's length) of
-   * the text before. The core sends the whole text first, and again after the log is read (`wb_thread_events`).
+   * the text before. An empty whole replacement withdraws the draft. An empty suffix leaves it unchanged.
+   * The core sends whole text first and after a log read (`wb_thread_events`). A later durable text event still appears.
    */
   offset?: number;
 }
@@ -1346,6 +1370,10 @@ export interface Commands {
   /** `reason`: why Remote control is unavailable, or can't take commands now. Absent when nothing stands in its way. */
   wb_code_control: { args: Record<string, never>; result: { available: boolean; enabled: boolean; reason?: string } };
   wb_code_control_set: { args: { enabled: boolean }; result: Commands["wb_code_control"]["result"] };
+  /** The person's answer to "Enable Remote control on this computer?", kept on this computer. A yes needs `signedInAt` (Unix ms) within 18 hours and turns Remote control on. */
+  wb_remote_control_answer: { args: { accept: boolean; signedInAt?: number | null }; result: Commands["wb_code_control"]["result"] };
+  /** Before sign-out, while the token works: Gateway forgets this device's yes, and the answer here goes, so the next sign-in asks again. */
+  wb_remote_control_sign_out: { args: Record<string, never>; result: null };
   /** The device whose command this computer last ran in the session, in the last 10 minutes; null otherwise. `at`: Unix ms. */
   wb_control_recent: { args: { threadId: string }; result: { deviceId: string; name?: string; at: number } | null };
   /** The session's pull request: the watch's last read, or a read now (which starts a watch when it finds one open). */
@@ -1646,6 +1674,8 @@ export interface Commands {
    * starting where no turn ran, so the turn in progress, its approvals and queued messages are all in it.
    */
   wb_thread_page: { args: { threadId: string; beforeSeq: number | null; limit: number | null }; result: EventsPage };
+  /** A result body's text is base64 UTF-8. Pass its 32-byte digest as expected to confirm a copy. */
+  wb_session_result_snapshot: { args: { threadId: string; childId: string; turnEndSeq: number; expected?: number[] }; result: { Ok: { body: { text: string; digest: number[] } } | "confirmed" } | { Err: "unavailable" | "denied" | "retryable" | "update_required" | "asleep" | "too_large" } };
   /**
    * The files of a session's folder, or a project's (a new session's), relative with "/", for the composer's @-mentions:
    * the tracked and untracked files less the ignored ones (outside a repository, a walk that skips hidden and build

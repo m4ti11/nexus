@@ -28,6 +28,7 @@ fn start() -> Start<'static> {
         cwd: "/work/repo",
         rewind: None,
         rewind_required: false,
+        on_subscription: false,
         instructions: None,
         prompt: None,
         name: None,
@@ -678,7 +679,7 @@ fn a_steer_during_a_turn_reserves_a_turn_for_its_sender() {
         text: text.into(),
         images: Vec::new(),
         person,
-        mcp_setup: None,
+        setup_authority: None,
     };
     assert!(
         acp.say(Say::User {
@@ -832,7 +833,7 @@ fn message_sent_into_own_turn_goes_at_once_and_its_answer_ends_the_turn() {
         text: "Are you finished?".into(),
         images: Vec::new(),
         person: true,
-        mcp_setup: None,
+        setup_authority: None,
     });
     let prompt = sent(&out).pop().unwrap_or_default();
     assert_eq!(prompt["method"], "session/prompt");
@@ -1909,7 +1910,7 @@ fn antigravity_composer_steer_keeps_its_queued_turn() {
             text: "Follow up".into(),
             images: Vec::new(),
             person: true,
-            mcp_setup: None,
+            setup_authority: None,
         }),
         [Out::TurnQueued(crate::driver::QueuedTurn::DriverInput(None))]
     );

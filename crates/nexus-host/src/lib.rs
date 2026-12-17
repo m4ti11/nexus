@@ -30,6 +30,7 @@ pub mod cloud_tools;
 pub mod files;
 pub mod gateway;
 pub mod git_push;
+pub mod keep_awake;
 pub mod local;
 pub mod local_sync;
 pub mod mcp;
@@ -302,9 +303,9 @@ pub async fn serve_as(
             .as_ref()
             .map(|_| nexus_workbench::session_sync::control_records::cli_records(&|name| std::env::var(name).ok()))
             .unwrap_or_default(),
-        // A standalone host (a cloud machine) resumes a turn its restart cut, once. The app's service leaves it to the
-        // person's Continue.
-        resume_cut_turns: local.is_none(),
+        // Every host resumes a turn its restart cut, within `restart_resume`'s limits: a cloud machine's reboot, and the
+        // app's service after a quit, a crash or an update. A turn the person stopped never resumes.
+        resume_cut_turns: true,
         ..subsession_config(&mode, subsessions)
     };
     if let Some(cloud) = cloud_file {
@@ -440,6 +441,13 @@ pub async fn serve_as(
         None => None,
     };
     configure_secret_files(secret_location, relay.as_deref(), &mut features);
+    // A cloud machine keeps the person's and its agents' holds across a restart or a wake.
+    if on_cloud {
+        api.workbench()
+            .set_machine_awake(Arc::new(nexus_workbench::machine_awake::MachineAwake::load(
+                &paths.keep_awake(),
+            )));
+    }
     let server = Arc::new(Server {
         api,
         hub: hub.clone(),
@@ -885,7 +893,7 @@ mod tests {
             serde_json::from_str(r#"{"subsessionAgents":{"antigravity":false,"codex":false}}"#)
                 .expect("saved subsession switches");
         let set = nexus_workbench::Subsessions {
-            watch_notice_limit: nexus_workbench::WatchNoticeLimit::UNLIMITED,
+            watch_notice_limit: nexus_workbench::WatchNoticeLimit::try_from(Some(25)).expect("valid cap"),
             limits: nexus_workbench::Limits {
                 max_starts: Some(3),
                 ..Default::default()
@@ -902,7 +910,7 @@ mod tests {
         let server = subsession_config(&Mode::Server, Some(set));
         assert!(server.subsessions);
         assert_eq!(server.orchestration, SERVER_LIMITS);
-        assert_eq!(server.watch_notice_limit.cap(), Some(10));
+        assert_eq!(server.watch_notice_limit, nexus_workbench::WatchNoticeLimit::UNLIMITED);
         assert_eq!(server.subsession_agents, nexus_workbench::SubsessionAgents::default());
     }
 }
